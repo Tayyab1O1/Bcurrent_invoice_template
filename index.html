@@ -129,6 +129,12 @@
   }
   .services-table tbody td input:focus { border-bottom-color: var(--purple); }
   .services-table tbody td.right-align input, td.right-align { text-align: right; }
+  .services-table tbody td input[readonly] {
+    background: var(--light-gray); color: var(--mid-gray);
+    border-bottom: 1.5px solid var(--border); cursor: not-allowed;
+    font-weight: 600; padding: 4px 6px; border-radius: 2px;
+  }
+  .services-table tbody td input[readonly]:focus { border-bottom-color: var(--border); }
 
   /* TOTALS */
   .totals-section { margin-top: 0; border-top: 2px solid var(--black); }
@@ -214,6 +220,9 @@
   }
   .invoice-footer span { font-size: 10px; color: var(--mid-gray); letter-spacing: 0.06em; }
   .footer-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--gold); display: inline-block; }
+
+  /* Footer visible on screen, excluded from PDF canvas capture */
+  .invoice-footer-pdf-hidden { display: flex; }
 
   /* ADD LINE BUTTON */
   #add-line-btn {
@@ -602,7 +611,7 @@
         <tbody id="services-tbody">
           <tr data-row="1">
             <td><input type="text" name="desc_1" placeholder="Service description"></td>
-            <td class="right-align"><input type="number" name="qty_1" placeholder="1" min="0" step="0.5" oninput="calcRow(this,1)"></td>
+            <td class="right-align"><input type="number" name="qty_1" placeholder="1" value="1" min="0" step="0.5" oninput="calcRow(this,1)"></td>
             <td class="right-align"><input type="number" name="rate_1" placeholder="0.00" min="0" step="0.01" oninput="calcRow(this,1)"></td>
             <td class="right-align" style="display:flex;align-items:center;justify-content:flex-end;gap:6px;">
               <input type="number" name="amount_1" placeholder="0.00" readonly style="text-align:right;">
@@ -681,7 +690,7 @@
   </div><!-- /invoice-body -->
 
   <!-- FOOTER BAR -->
-  <div class="invoice-footer">
+  <div class="invoice-footer invoice-footer-pdf-hidden" id="invoice-footer-bar">
     <span>BCurrent Performing Arts &nbsp;|&nbsp; bcurrent.ca</span>
     <span class="footer-dot"></span>
     <span>Please retain a copy of this invoice for your records.</span>
@@ -729,7 +738,7 @@
     tr.setAttribute('data-row', rowCount);
     tr.innerHTML = `
       <td><input type="text" name="desc_${rowCount}" placeholder="Service description"></td>
-      <td class="right-align"><input type="number" name="qty_${rowCount}" placeholder="1" min="0" step="0.5" oninput="calcRow(this,${rowCount})"></td>
+      <td class="right-align"><input type="number" name="qty_${rowCount}" placeholder="1" value="1" min="0" step="0.5" oninput="calcRow(this,${rowCount})"></td>
       <td class="right-align"><input type="number" name="rate_${rowCount}" placeholder="0.00" min="0" step="0.01" oninput="calcRow(this,${rowCount})"></td>
       <td class="right-align" style="display:flex;align-items:center;justify-content:flex-end;gap:6px;">
         <input type="number" name="amount_${rowCount}" placeholder="0.00" readonly style="text-align:right;">
@@ -890,6 +899,9 @@
           if (sr) sr.remove();
           const al = doc.getElementById('add-line-btn');
           if (al) al.remove();
+          // Remove footer bar from clone — it will be rendered by jsPDF on last page
+          const fb = doc.getElementById('invoice-footer-bar');
+          if (fb) fb.remove();
         }
       });
 
@@ -910,6 +922,7 @@
 
       // A4 dimensions in mm
       const pageWidth = 210;
+      const pageHeightMm = 297;
       const imgWidthPx = canvas.width;
       const imgHeightPx = canvas.height;
       const ratio = imgHeightPx / imgWidthPx;
@@ -918,16 +931,52 @@
 
       const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
 
+      // Footer drawing helper — draws BCurrent footer bar at bottom of current page
+      function drawFooterBar(pdf) {
+        const fh = 10; // footer height in mm
+        const fy = pageHeightMm - fh;
+        // Black background bar
+        pdf.setFillColor(10, 10, 10);
+        pdf.rect(0, fy, pageWidth, fh, 'F');
+        // Left text
+        pdf.setFont('helvetica', 'normal');
+        pdf.setFontSize(7);
+        pdf.setTextColor(176, 168, 158);
+        pdf.text('BCurrent Performing Arts  |  bcurrent.ca', 12, fy + 6.2);
+        // Gold dot (circle)
+        pdf.setFillColor(232, 184, 75);
+        pdf.circle(pageWidth / 2, fy + 5, 1.5, 'F');
+        // Right text
+        const rtxt = 'Please retain a copy of this invoice for your records.';
+        pdf.setTextColor(176, 168, 158);
+        const tw = pdf.getTextWidth(rtxt);
+        pdf.text(rtxt, pageWidth - 12 - tw, fy + 6.2);
+      }
+
+      // Content area height per page (leave space for footer on last page)
+      const footerHeightMm = 10;
+
       // If content taller than A4, paginate
-      const pageHeightMm = 297;
-      if (imgHeightMm <= pageHeightMm) {
+      if (imgHeightMm <= pageHeightMm - footerHeightMm) {
         pdf.addImage(imgData, 'PNG', 0, 0, imgWidthMm, imgHeightMm);
+        drawFooterBar(pdf);
       } else {
+        // Multi-page: content fills pages normally, footer only on last page
         let yOffset = 0;
+        let pageIndex = 0;
+        const usableHeight = pageHeightMm - footerHeightMm;
+        // How many pages needed?
+        const totalPages = Math.ceil(imgHeightMm / pageHeightMm);
+
         while (yOffset < imgHeightMm) {
-          if (yOffset > 0) pdf.addPage();
+          if (pageIndex > 0) pdf.addPage();
+          const isLastPage = (yOffset + pageHeightMm >= imgHeightMm);
           pdf.addImage(imgData, 'PNG', 0, -yOffset, imgWidthMm, imgHeightMm);
+          if (isLastPage) {
+            drawFooterBar(pdf);
+          }
           yOffset += pageHeightMm;
+          pageIndex++;
         }
       }
 
