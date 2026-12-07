@@ -854,10 +854,31 @@
       removeButtons.forEach(b => b.style.display = 'none');
 
       await new Promise(r => setTimeout(r, 100));
+
+      // Page geometry: A4 with real margins, so content never touches the
+      // page edges, plus room at the bottom for the footer bar.
+      const pageWidth = 210;
+      const pageHeightMm = 297;
+      const marginX = 12;
+      const marginTop = 16;
+      const marginBottom = 22;
+      const footerHeightMm = 10;
+      const contentWidthMm = pageWidth - marginX * 2;
+      const usableHeightMm = pageHeightMm - marginTop - marginBottom;
+
+      // Section boundaries (in mm, content-space) get measured inside
+      // onclone below, against the clone's own rendered layout \u2014 the exact
+      // one html2canvas captures (forced to an 820px-wide window via the
+      // `windowWidth` option below, which can differ from this tab's actual
+      // width and reflow text/rows differently). Measuring anywhere else
+      // would risk mismatched row heights and corrupted page breaks.
+      let wrapperRectForBreaks, mmPerPxForBreaks, sectionBoundaries,
+        servicesHeaderBoundary, headerHeightMm, tableRowBoundaries, totalsBoundary;
+
       setProgress(40, 'Capturing layout\u2026');
 
       const canvas = await html2canvas(document.getElementById('invoice-wrapper'), {
-        scale: 2,
+        scale: 3,
         useCORS: true,
         allowTaint: true,
         backgroundColor: '#ffffff',
@@ -902,6 +923,42 @@
           // Remove footer bar from clone — it will be rendered by jsPDF on last page
           const fb = doc.getElementById('invoice-footer-bar');
           if (fb) fb.remove();
+
+          // Measure section boundaries now, against this clone's final
+          // layout (the one about to be rasterized), so mm positions line
+          // up exactly with the captured canvas.
+          wrapperRectForBreaks = cloneWrapper.getBoundingClientRect();
+          mmPerPxForBreaks = contentWidthMm / wrapperRectForBreaks.width;
+          const toMm = (el) => {
+            const r = el.getBoundingClientRect();
+            return {
+              top: (r.top - wrapperRectForBreaks.top) * mmPerPxForBreaks,
+              bottom: (r.bottom - wrapperRectForBreaks.top) * mmPerPxForBreaks
+            };
+          };
+
+          // The services table is handled on its own: it only ever breaks
+          // between rows (never mid-row), and repeats its header whenever it
+          // continues onto a new page.
+          const clonedServicesSection = doc.getElementById('services-tbody').closest('.form-section');
+          sectionBoundaries = Array.from(
+            doc.querySelectorAll('.invoice-body > .invoice-number-row, .invoice-body > .form-section, .invoice-body > .footer-notes')
+          )
+            .filter(el => el !== clonedServicesSection)
+            .map(toMm);
+
+          const clonedLabelEl = clonedServicesSection.querySelector('.section-header');
+          const clonedTheadEl = clonedServicesSection.querySelector('thead');
+          servicesHeaderBoundary = {
+            top: toMm(clonedLabelEl).top,
+            bottom: toMm(clonedTheadEl).bottom
+          };
+          headerHeightMm = servicesHeaderBoundary.bottom - servicesHeaderBoundary.top;
+          // Scoped to #services-tbody specifically (not just "tbody tr"),
+          // since the totals table below it has its own implicit <tbody>
+          // the browser inserts automatically, which "tbody tr" would also match.
+          tableRowBoundaries = Array.from(doc.getElementById('services-tbody').querySelectorAll('tr')).map(toMm);
+          totalsBoundary = toMm(clonedServicesSection.querySelector('.totals-section'));
         }
       });
 
@@ -918,22 +975,36 @@
       await new Promise(r => setTimeout(r, 80));
 
       const { jsPDF } = window.jspdf;
-      const imgData = canvas.toDataURL('image/png', 1.0);
 
-      // A4 dimensions in mm
-      const pageWidth = 210;
-      const pageHeightMm = 297;
       const imgWidthPx = canvas.width;
       const imgHeightPx = canvas.height;
       const ratio = imgHeightPx / imgWidthPx;
-      const imgWidthMm = pageWidth;
+      const imgWidthMm = contentWidthMm;
       const imgHeightMm = imgWidthMm * ratio;
+      const pxPerMm = canvas.width / contentWidthMm; // canvas px per content-space mm
+
+      // Crops an exact slice of the captured canvas, in content-space mm, so
+      // each page only ever embeds the bit it needs (no bleed past margins,
+      // no overlap with the previous page).
+      function cropSlice(startMm, heightMm) {
+        const sy = Math.max(0, Math.round(startMm * pxPerMm));
+        const sh = Math.max(1, Math.min(Math.round(heightMm * pxPerMm), canvas.height - sy));
+        const sliceCanvas = document.createElement('canvas');
+        sliceCanvas.width = canvas.width;
+        sliceCanvas.height = sh;
+        sliceCanvas.getContext('2d').drawImage(canvas, 0, sy, canvas.width, sh, 0, 0, canvas.width, sh);
+        return { dataUrl: sliceCanvas.toDataURL('image/jpeg', 0.95), heightMm: sh / pxPerMm };
+      }
+
+      // The services table's label + column-header row, cropped once so it
+      // can be redrawn at the top of any page the table continues onto.
+      const headerImgData = cropSlice(servicesHeaderBoundary.top, headerHeightMm).dataUrl;
 
       const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
 
       // Footer drawing helper — draws BCurrent footer bar at bottom of current page
       function drawFooterBar(pdf) {
-        const fh = 10; // footer height in mm
+        const fh = footerHeightMm;
         const fy = pageHeightMm - fh;
         // Black background bar
         pdf.setFillColor(10, 10, 10);
@@ -953,32 +1024,91 @@
         pdf.text(rtxt, pageWidth - 12 - tw, fy + 6.2);
       }
 
-      // Content area height per page (leave space for footer on last page)
-      const footerHeightMm = 10;
+      // Lays out pages so breaks fall between sections (never through one —
+      // e.g. the banking info always starts a fresh page rather than being
+      // cut), the services table only breaks between rows and repeats its
+      // header when it does, and no page is left empty at the end.
+      function buildPageBreaks() {
+        const pages = [{ start: 0, continuesTable: false }];
+        let pageTop = 0;
+        let continuesTable = false;
+        const availableOnCurrentPage = () => usableHeightMm - (continuesTable ? headerHeightMm : 0);
 
-      // If content taller than A4, paginate
-      if (imgHeightMm <= pageHeightMm - footerHeightMm) {
-        pdf.addImage(imgData, 'PNG', 0, 0, imgWidthMm, imgHeightMm);
-        drawFooterBar(pdf);
-      } else {
-        // Multi-page: content fills pages normally, footer only on last page
-        let yOffset = 0;
-        let pageIndex = 0;
-        const usableHeight = pageHeightMm - footerHeightMm;
-        // How many pages needed?
-        const totalPages = Math.ceil(imgHeightMm / pageHeightMm);
+        function placeAtomic(block) {
+          let avail = availableOnCurrentPage();
+          if (block.bottom - pageTop <= avail) return;
 
-        while (yOffset < imgHeightMm) {
-          if (pageIndex > 0) pdf.addPage();
-          const isLastPage = (yOffset + pageHeightMm >= imgHeightMm);
-          pdf.addImage(imgData, 'PNG', 0, -yOffset, imgWidthMm, imgHeightMm);
-          if (isLastPage) {
-            drawFooterBar(pdf);
+          if (block.top > pageTop) {
+            pageTop = block.top;
+            continuesTable = false;
+            pages.push({ start: pageTop, continuesTable: false });
+            avail = availableOnCurrentPage();
           }
-          yOffset += pageHeightMm;
-          pageIndex++;
+
+          // Taller than a whole page even on its own — overflow-slice as a last resort.
+          while (block.bottom - pageTop > avail) {
+            pageTop += avail;
+            continuesTable = false;
+            pages.push({ start: pageTop, continuesTable: false });
+            avail = availableOnCurrentPage();
+          }
         }
+
+        const preBlocks = sectionBoundaries.filter(b => b.top < servicesHeaderBoundary.top);
+        const postBlocks = sectionBoundaries.filter(b => b.top >= servicesHeaderBoundary.top);
+
+        preBlocks.forEach(placeAtomic);
+        placeAtomic(servicesHeaderBoundary);
+
+        tableRowBoundaries.forEach(row => {
+          let avail = availableOnCurrentPage();
+          if (row.bottom - pageTop > avail) {
+            // Never split a row: push it whole onto a fresh page that repeats the header.
+            pageTop = row.top;
+            continuesTable = true;
+            pages.push({ start: pageTop, continuesTable: true });
+            avail = availableOnCurrentPage();
+            while (row.bottom - pageTop > avail) {
+              pageTop += avail;
+              pages.push({ start: pageTop, continuesTable: true });
+              avail = availableOnCurrentPage();
+            }
+          }
+        });
+
+        placeAtomic(totalsBoundary);
+        postBlocks.forEach(placeAtomic);
+
+        // Never leave a trailing page with no real content on it.
+        const epsilon = 0.5;
+        while (pages.length > 1 && imgHeightMm - pages[pages.length - 1].start < epsilon) {
+          pages.pop();
+        }
+
+        return pages;
       }
+
+      const pages = buildPageBreaks();
+      pages.forEach((page, pageIndex) => {
+        if (pageIndex > 0) pdf.addPage();
+        let y = marginTop;
+        if (page.continuesTable) {
+          pdf.addImage(headerImgData, 'JPEG', marginX, y, contentWidthMm, headerHeightMm);
+          y += headerHeightMm;
+        }
+        // Slice exactly up to where the next page starts (or the end of the
+        // content on the last page) — never the full per-page budget, which
+        // can leave unused space at the bottom of a page and would otherwise
+        // bleed the next row in twice (shown cut off here, then again in full
+        // at the top of the next page).
+        const nextStartMm = pageIndex + 1 < pages.length ? pages[pageIndex + 1].start : imgHeightMm;
+        const sliceHeightMm = nextStartMm - page.start;
+        const slice = cropSlice(page.start, sliceHeightMm);
+        pdf.addImage(slice.dataUrl, 'JPEG', marginX, y, imgWidthMm, slice.heightMm);
+        if (pageIndex === pages.length - 1) {
+          drawFooterBar(pdf);
+        }
+      });
 
       setProgress(90, 'Saving PDF\u2026');
       await new Promise(r => setTimeout(r, 80));
